@@ -1,6 +1,8 @@
 """Write the Basalt-format calibration JSON slam-rs reads, from the BEV rig files.
 
-  python3 scripts/slamrs/make_calib.py [--scale 2] [-o config/slamrs/bev_calib_s2.json]
+  [BEV_DIR=<BEV_Jetson checkout>] python3 scripts/slamrs/make_calib.py [--scale 2] [-o config/slamrs/bev_calib_s2.json]
+
+The rig files are read from the rig repo (BEV_DIR, default ../BEV); the paths below are in it.
 
 intrinsics : KB4 fitted to the round-2 Mei solves (fit_kb4.py), at 1/scale resolution
 extrinsics : T_imu_cami = T_imu_cam1 @ T_cam1_cami
@@ -19,12 +21,11 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from fit_kb4 import fit
+from fit_kb4 import BEV, REPO, fit
 
-REPO = Path(__file__).resolve().parents[2]
-RIG = REPO / "config/rig/rig_extrinsics_imx296.yaml"
-IMU = REPO / "config/calib/imu_mpu9250.yaml"
-KALIBR = REPO / "datasets/calib_20260901/ros1/camimu_5ms-camchain-imucam.yaml"
+RIG = BEV / "config/rig/rig_extrinsics_imx296.yaml"
+IMU = BEV / "config/calib/imu_mpu9250.yaml"
+KALIBR = BEV / "datasets/calib_20260901/ros1/camimu_5ms-camchain-imucam.yaml"
 NOISE_INFLATION = 5.0
 
 

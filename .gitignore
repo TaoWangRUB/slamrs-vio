@@ -1,0 +1,11 @@
+# Rust workspace build output
+rust/target/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Recorded logs and replay results: tens of GB, kept outside git
+datasets/
+out/

@@ -33,9 +33,14 @@ def least_squares_lm(fun, p0, iters=200):
         cost = cn
     return p
 
+import os
 from pathlib import Path
 
-CALIB = str(Path(__file__).resolve().parents[2] / "config/calib/imx296_1456x1088/cam{}.yaml")
+REPO = Path(__file__).resolve().parents[2]
+# The rig's own calibration (Mei intrinsics, extrinsics, IMU) stays in the rig repo, BEV_Jetson:
+# BEV_DIR points at a checkout of it, by default the sibling directory.
+BEV = Path(os.environ.get("BEV_DIR", REPO.parent / "BEV"))
+CALIB = str(BEV / "config/calib/imx296_1456x1088/cam{}.yaml")
 
 
 def mei_unproject(u, v, xi, fx, fy, cx, cy, k1, k2, p1, p2):
