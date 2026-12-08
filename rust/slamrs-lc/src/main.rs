@@ -3,13 +3,19 @@
 //! `replay <log> <out>` mirrors scripts/slamrs/run_slamrs_lc.py: the same raw-log reader, the
 //! same VIO call sequence and the same output files, so the Python comparison and Rerun tools
 //! read its results unchanged and the Python outputs serve as the fixtures the port is held to.
+//!
+//! `live` runs the same VIO on frames and IMU samples as they arrive over the link (link.rs);
+//! `feed` plays a recorded log into it in the rig's place, `watch` prints the poses it sends.
 
 mod backend;
 mod config;
+mod feed;
 mod fmtg;
 mod geom;
 mod keyframes;
 mod klt;
+mod link;
+mod live;
 mod log;
 mod pnp;
 mod posegraph;
@@ -24,8 +30,6 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-
-use crate::fmtg::g9;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -70,6 +74,89 @@ enum Command {
         #[arg(long)]
         no_lc: bool,
     },
+    /// The VIO on cameras and IMU as they arrive over the link. Stop it with Ctrl-C.
+    Live {
+        /// Where sources and subscribers connect: tcp:HOST:PORT, unix:/PATH or unix:@NAME.
+        #[arg(long, default_value = link::DEFAULT_ENDPOINT)]
+        listen: link::Endpoint,
+        /// Output directory: slamrs_vio.csv, live_sets.csv, live_summary.json.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// What to do when sets arrive faster than they are tracked.
+        #[arg(long, value_enum, default_value_t = live::Policy::Newest)]
+        policy: live::Policy,
+        /// Sets that may wait: for their IMU samples (newest), or for the tracker before the
+        /// sender is held back (all).
+        #[arg(long, default_value_t = 4)]
+        queue: usize,
+        /// CPU frontend worker threads (the estimator is always one thread).
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
+        /// CubeCL/wgpu frontend lane (binary built with --features gpu-wgpu).
+        #[arg(long)]
+        gpu: bool,
+        /// slam-rs calibration JSON (Basalt format).
+        #[arg(long, default_value = "config/slamrs/bev_calib_s2.json")]
+        calib: PathBuf,
+        /// slam-rs VIO config JSON; the fast profile is what keeps up on the TX2.
+        #[arg(long, default_value = "config/slamrs/bev_vio_config_fast.json")]
+        config: PathBuf,
+        /// Calibrated camera-IMU lag in nanoseconds: t_imu = t_cam + lag.
+        #[arg(long, default_value_t = log::IMU_LAG_NS)]
+        imu_lag_ns: i64,
+        /// The rig must stand this still for its first two seconds: largest gyro standard
+        /// deviation of an axis, rad/s (0 = do not check).
+        #[arg(long, default_value_t = 0.08)]
+        rest_gyro_std: f64,
+        /// The same for the accelerometer, m/s2 (0 = do not check).
+        #[arg(long, default_value_t = 0.5)]
+        rest_accel_std: f64,
+        /// How long a set waits for the IMU samples that cover it before it is dropped.
+        #[arg(long, default_value_t = 200)]
+        imu_wait_ms: u64,
+        /// Seconds between status lines (0 = none).
+        #[arg(long, default_value_t = 5.0)]
+        status_s: f64,
+        /// Exit when the source has sent its last message and left (for `feed`).
+        #[arg(long)]
+        once: bool,
+    },
+    /// Play a recorded log into `live`, in the rig's place.
+    Feed {
+        /// The imglog directory.
+        log: PathBuf,
+        #[arg(long, default_value = link::DEFAULT_ENDPOINT)]
+        to: link::Endpoint,
+        /// Speed relative to the recording.
+        #[arg(long, default_value_t = 1.0)]
+        rate: f64,
+        /// No clock: send as fast as the receiver takes it (with `live --policy all`).
+        #[arg(long)]
+        lossless: bool,
+        /// Send every Nth set: 2 turns a 20 fps log into a 10 fps camera.
+        #[arg(long, default_value_t = 1)]
+        every: usize,
+        /// First set to send.
+        #[arg(long, default_value_t = 0)]
+        start_set: usize,
+        /// Stop after this many sets (0 = all).
+        #[arg(long, default_value_t = 0)]
+        max_sets: usize,
+        /// How long after its exposure a frame leaves the capture pipeline. Negative plays an
+        /// IMU that arrives later than the frames.
+        #[arg(long, default_value_t = 25.0, allow_negative_numbers = true)]
+        frame_delay_ms: f64,
+    },
+    /// Subscribe to a running `live` and print its poses as CSV.
+    Watch {
+        #[arg(long, default_value = link::DEFAULT_ENDPOINT)]
+        from: link::Endpoint,
+        /// Stop after this many poses (0 = until `live` stops).
+        #[arg(long, default_value_t = 0)]
+        max: usize,
+    },
+    /// Write a log at the VIO's resolution: a quarter of the bytes, the same replay.
+    Halve { log: PathBuf, out: PathBuf },
     /// Parity debugging: dump the prepared IMU samples and the halved frames of one set, so they
     /// can be compared with what run_slamrs.py feeds the same core.
     DebugDump {
@@ -104,8 +191,6 @@ fn debug_dump(log_dir: &PathBuf, out: &PathBuf, set: usize) -> Result<(), String
     println!("frames {}x{} written", log.out_width(), log.out_height());
     Ok(())
 }
-
-const HDR: &str = "t_ns,status,tx,ty,tz,qx,qy,qz,qw,vx,vy,vz,bax,bay,baz,bgx,bgy,bgz,num_obs,num_landmarks,track_ms,fe_ms,est_ms";
 
 fn replay(
     log_dir: &PathBuf,
@@ -190,7 +275,9 @@ fn replay(
         }
         st[1] += ts.elapsed().as_secs_f64();
         let ts = Instant::now();
-        let (nn, frames) = rx.recv().map_err(|_| "frame reader stopped early".to_string())?;
+        let (nn, frames) = rx
+            .recv()
+            .map_err(|_| "frame reader stopped early".to_string())?;
         debug_assert_eq!(nn, n);
         st[0] += ts.elapsed().as_secs_f64();
         let seam0 = vio::Vio::seam();
@@ -200,9 +287,16 @@ fn replay(
         let seam1 = vio::Vio::seam();
         {
             let b = vio.frontend_breakdown_ms();
-            let mut row = format!("{t},{dt_ms:.3},{:.3},{:.3},{:.3},{:.3},{:.3}", b[0], b[1], b[2], b[3], b[4]);
+            let mut row = format!(
+                "{t},{dt_ms:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
+                b[0], b[1], b[2], b[3], b[4]
+            );
             for k in 0..4 {
-                row.push_str(&format!(",{},{:.3}", seam1[k].0 - seam0[k].0, seam1[k].1 - seam0[k].1));
+                row.push_str(&format!(
+                    ",{},{:.3}",
+                    seam1[k].0 - seam0[k].0,
+                    seam1[k].1 - seam0[k].1
+                ));
             }
             fe_rows.push(row);
         }
@@ -214,22 +308,7 @@ fn replay(
             (s.num_observations, s.landmark_ids.len(), s.est_ms)
         });
         let fe_ms = vio.frontend_ms();
-        let mut row = format!("{},{}", t, vio::status_int(r.status));
-        for v in r
-            .world_from_rig
-            .iter()
-            .chain(r.velocity.iter())
-            .chain(r.accel_bias.iter())
-            .chain(r.gyro_bias.iter())
-        {
-            row.push(',');
-            row.push_str(&g9(*v));
-        }
-        for v in [nobs as f64, nlm as f64, dt_ms, fe_ms, est_ms] {
-            row.push(',');
-            row.push_str(&g9(v));
-        }
-        rows.push(row);
+        rows.push(vio::csv_row(t, &r, nobs, nlm, dt_ms, fe_ms, est_ms));
         frames_out.push((
             t,
             geom::pose7_to_iso(&r.world_from_rig),
@@ -272,7 +351,9 @@ fn replay(
         }
     }
     drop(rx);
-    reader.join().map_err(|_| "frame reader panicked".to_string())??;
+    reader
+        .join()
+        .map_err(|_| "frame reader panicked".to_string())??;
     if let Some(b) = backend.as_mut() {
         let ts = Instant::now();
         for idx in tracker.flush() {
@@ -283,11 +364,17 @@ fn replay(
     }
     println!(
         "stages (s): frames (wait) {:.1}  imu {:.1}  track {:.1}  snapshot {:.1}  keyframe tracker {:.1}  backend {:.1}  total {:.1}",
-        st[0], st[1], st[2], st[3], st[4], st[5], t0.elapsed().as_secs_f64()
+        st[0],
+        st[1],
+        st[2],
+        st[3],
+        st[4],
+        st[5],
+        t0.elapsed().as_secs_f64()
     );
     let path = out.join("slamrs_vio.csv");
     let mut f = fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    writeln!(f, "{HDR}").map_err(|e| e.to_string())?;
+    writeln!(f, "{}", vio::CSV_HEADER).map_err(|e| e.to_string())?;
     for row in &rows {
         writeln!(f, "{row}").map_err(|e| e.to_string())?;
     }
@@ -322,6 +409,16 @@ fn replay(
     Ok(())
 }
 
+fn done(r: Result<(), String>) -> ExitCode {
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Version => {
@@ -353,12 +450,58 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::DebugDump { log, out, set } => match debug_dump(&log, &out, set) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        Command::DebugDump { log, out, set } => done(debug_dump(&log, &out, set)),
+        Command::Live {
+            listen,
+            out,
+            policy,
+            queue,
+            threads,
+            gpu,
+            calib,
+            config,
+            imu_lag_ns,
+            rest_gyro_std,
+            rest_accel_std,
+            imu_wait_ms,
+            status_s,
+            once,
+        } => done(live::run(&live::LiveArgs {
+            listen,
+            out,
+            calib,
+            config,
+            threads,
+            gpu,
+            policy,
+            queue,
+            imu_lag_ns,
+            rest_gyro_std,
+            rest_accel_std,
+            imu_wait_ms,
+            status_s,
+            once,
+        })),
+        Command::Feed {
+            log,
+            to,
+            rate,
+            lossless,
+            every,
+            start_set,
+            max_sets,
+            frame_delay_ms,
+        } => done(feed::run(&feed::FeedArgs {
+            log,
+            to,
+            rate,
+            lossless,
+            every,
+            start_set,
+            max_sets,
+            frame_delay_ms,
+        })),
+        Command::Watch { from, max } => done(live::watch(&from, max)),
+        Command::Halve { log, out } => done(feed::halve_log(&log, &out)),
     }
 }

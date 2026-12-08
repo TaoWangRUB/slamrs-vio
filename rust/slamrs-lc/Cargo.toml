@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "slam-rs VIO with the BEV loop-closing backend: raw-log replay, keyframe records, KLT verification, 4-DoF pose graph."
+description = "slam-rs VIO with the BEV loop-closing backend: raw-log replay, live over the link, keyframe records, KLT verification, 4-DoF pose graph."
 
 [[bin]]
 name = "slamrs-lc"
@@ -21,3 +21,4 @@ serde_json = { workspace = true }
 clap = { workspace = true }
 memmap2 = { workspace = true }
 thiserror = { workspace = true }
+libc = { workspace = true }

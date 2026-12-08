@@ -26,6 +26,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 clap = { version = "4", features = ["derive"] }
 memmap2 = "0.9"
 thiserror = "2"
+# signal handlers for `live`; already in the lockfile through memmap2
+libc = "0.2"
 
 [patch.crates-io]
 cubecl-common = { path = "../third_party/rerun-examples/packages/slam-rs/target/patch/cubecl-common-0.11.0-pre.3" }

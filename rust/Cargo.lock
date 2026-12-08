@@ -3393,6 +3393,7 @@ name = "slamrs-lc"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "memmap2",
  "nalgebra",
  "serde",

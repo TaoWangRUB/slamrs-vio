@@ -9,6 +9,11 @@
 //!   still; samples that do not advance time are dropped;
 //! - frames are the raw 1456x1088 mono8 halved with OpenCV's INTER_AREA, which for an exact 2x
 //!   is the rounded mean of each 2x2 block, `(a + b + c + d + 2) >> 2`.
+//!
+//! A log whose `geometry.txt` says `scale 2` already holds halved frames (`slamrs-lc halve`, or a
+//! recording of what the live VIO received) and is read as it is. The IMU preparation is split
+//! in two so that the live path runs the same arithmetic on samples as they arrive:
+//! [`parse_imu_raw`] reads the file, [`RestCalib`] is the correction measured at rest.
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -38,15 +43,88 @@ pub struct Imu {
     pub a0_norm: f64,
 }
 
+/// The IMU file as recorded: the stamp on the IMU's clock edge, nothing shifted or corrected.
+#[derive(Debug, Clone, Default)]
+pub struct RawImu {
+    pub t: Vec<i64>,
+    pub acc: Vec<[f64; 3]>,
+    pub gyr: Vec<[f64; 3]>,
+}
+
+/// How long the rig is taken to stand still at the start, in which the correction is measured.
+pub const REST_NS: i64 = 2_000_000_000;
+
+/// The correction measured while the rig stands still: the gyro's mean (its bias) and the part of
+/// the accelerometer's mean along gravity that exceeds g. |a| at rest reads ~10.4 on this
+/// MPU-9250 (uncalibrated zero-g offset); only the component along gravity is observable from one
+/// pose, so exactly that is removed.
+#[derive(Debug, Clone, Copy)]
+pub struct RestCalib {
+    pub g0: [f64; 3],
+    pub corr: [f64; 3],
+    /// |a| at rest before the correction.
+    pub a0_norm: f64,
+}
+
+impl RestCalib {
+    /// From the first `n_rest` samples (at least one), summed in order.
+    pub fn from_rest(acc: &[[f64; 3]], gyr: &[[f64; 3]], n_rest: usize) -> Self {
+        let n_rest = n_rest.max(1);
+        let mean = |rows: &[[f64; 3]]| -> [f64; 3] {
+            let mut s = [0.0; 3];
+            for r in rows.iter().take(n_rest) {
+                for k in 0..3 {
+                    s[k] += r[k];
+                }
+            }
+            [
+                s[0] / n_rest as f64,
+                s[1] / n_rest as f64,
+                s[2] / n_rest as f64,
+            ]
+        };
+        let g0 = mean(gyr);
+        let a0 = mean(acc);
+        let a0n = (a0[0] * a0[0] + a0[1] * a0[1] + a0[2] * a0[2]).sqrt();
+        let corr = [
+            a0[0] - 9.80665 * a0[0] / a0n,
+            a0[1] - 9.80665 * a0[1] / a0n,
+            a0[2] - 9.80665 * a0[2] / a0n,
+        ];
+        Self {
+            g0,
+            corr,
+            a0_norm: a0n,
+        }
+    }
+
+    pub fn gyr(&self, g: &[f64; 3]) -> [f64; 3] {
+        [g[0] - self.g0[0], g[1] - self.g0[1], g[2] - self.g0[2]]
+    }
+
+    pub fn acc(&self, a: &[f64; 3]) -> [f64; 3] {
+        [
+            a[0] - self.corr[0],
+            a[1] - self.corr[1],
+            a[2] - self.corr[2],
+        ]
+    }
+}
+
 #[allow(dead_code)]
 pub struct RawLog {
     pub dir: PathBuf,
     pub width: usize,
     pub height: usize,
     pub bytes_per_frame: usize,
+    /// 1 for a rig recording (frames are halved on the way out), 2 for a log that already
+    /// holds halved frames.
+    pub scale: usize,
     raws: Vec<Mmap>,
     /// (stamp, byte offset per camera) of every complete set, in cam1 order.
     pub sets: Vec<(i64, [usize; CAMERAS])>,
+    /// Each camera's own stamp in every set, beside `sets`.
+    pub set_stamps: Vec<[i64; CAMERAS]>,
     pub n_cam1: usize,
     pub imu: Imu,
 }
@@ -82,10 +160,9 @@ fn parse_index(path: &Path) -> Result<Vec<(i64, usize)>, LogError> {
     Ok(out)
 }
 
-fn parse_imu(path: &Path) -> Result<Imu, LogError> {
-    let mut t = Vec::new();
-    let mut acc = Vec::new();
-    let mut gyr = Vec::new();
+/// The rows of `imu0.csv` as they are: stamp, accelerometer, gyro.
+pub fn parse_imu_raw(path: &Path) -> Result<RawImu, LogError> {
+    let mut out = RawImu::default();
     for line in read_text(path)?.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -103,57 +180,37 @@ fn parse_imu(path: &Path) -> Result<Imu, LogError> {
             ));
         }
         // numpy loads the stamp as float64 and casts; 4e12 is exact either way
-        t.push(v[0] as i64 - IMU_LAG_NS);
-        acc.push([v[1], v[2], v[3]]);
-        gyr.push([v[4], v[5], v[6]]);
+        out.t.push(v[0] as i64);
+        out.acc.push([v[1], v[2], v[3]]);
+        out.gyr.push([v[4], v[5], v[6]]);
     }
-    if t.is_empty() {
+    if out.t.is_empty() {
         return Err(LogError::Parse(path.to_path_buf(), "no samples".into()));
     }
+    Ok(out)
+}
+
+fn parse_imu(path: &Path) -> Result<Imu, LogError> {
+    let raw = parse_imu_raw(path)?;
+    let t: Vec<i64> = raw.t.iter().map(|&x| x - IMU_LAG_NS).collect();
+    let (acc, gyr) = (&raw.acc, &raw.gyr);
     // the rig is still for the first two seconds of every log
-    let t_rest = t[0] + 2_000_000_000;
+    let t_rest = t[0] + REST_NS;
     let n_rest = t.iter().filter(|&&x| x < t_rest).count().max(1);
-    let mean = |rows: &[[f64; 3]]| -> [f64; 3] {
-        let mut s = [0.0; 3];
-        for r in rows.iter().take(n_rest) {
-            for k in 0..3 {
-                s[k] += r[k];
-            }
-        }
-        [
-            s[0] / n_rest as f64,
-            s[1] / n_rest as f64,
-            s[2] / n_rest as f64,
-        ]
-    };
-    let g0 = mean(&gyr);
-    let a0 = mean(&acc);
-    let a0n = (a0[0] * a0[0] + a0[1] * a0[1] + a0[2] * a0[2]).sqrt();
-    // |a| at rest reads ~10.4 (uncalibrated zero-g offset). Only the component along gravity
-    // is observable from one pose, so remove exactly that.
-    let corr = [
-        a0[0] - 9.80665 * a0[0] / a0n,
-        a0[1] - 9.80665 * a0[1] / a0n,
-        a0[2] - 9.80665 * a0[2] / a0n,
-    ];
+    let rest = RestCalib::from_rest(acc, gyr, n_rest);
     let mut out = Imu {
         t: Vec::new(),
         gyr: Vec::new(),
         acc: Vec::new(),
-        a0_norm: a0n,
+        a0_norm: rest.a0_norm,
     };
     for i in 0..t.len() {
         if i > 0 && t[i] <= t[i - 1] {
             continue; // keep only samples that advance time
         }
         out.t.push(t[i]);
-        out.gyr
-            .push([gyr[i][0] - g0[0], gyr[i][1] - g0[1], gyr[i][2] - g0[2]]);
-        out.acc.push([
-            acc[i][0] - corr[0],
-            acc[i][1] - corr[1],
-            acc[i][2] - corr[2],
-        ]);
+        out.gyr.push(rest.gyr(&gyr[i]));
+        out.acc.push(rest.acc(&acc[i]));
     }
     Ok(out)
 }
@@ -164,19 +221,21 @@ impl RawLog {
         let mut width = 0;
         let mut height = 0;
         let mut bpf = 0;
+        let mut scale = 1;
         for line in read_text(&geo_path)?.lines() {
             let mut it = line.split_whitespace();
             match (it.next(), it.next()) {
                 (Some("width"), Some(v)) => width = v.parse().unwrap_or(0),
                 (Some("height"), Some(v)) => height = v.parse().unwrap_or(0),
                 (Some("bytes_per_frame"), Some(v)) => bpf = v.parse().unwrap_or(0),
+                (Some("scale"), Some(v)) => scale = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
-        if width == 0 || height == 0 || bpf != width * height {
+        if width == 0 || height == 0 || bpf != width * height || (scale != 1 && scale != SCALE) {
             return Err(LogError::Parse(
                 geo_path,
-                format!("width {width} height {height} bytes_per_frame {bpf}"),
+                format!("width {width} height {height} bytes_per_frame {bpf} scale {scale}"),
             ));
         }
         let mut raws = Vec::with_capacity(CAMERAS);
@@ -191,8 +250,10 @@ impl RawLog {
         }
         // framesets: cam1 drives; each other camera contributes its nearest frame within 1 ms
         let mut sets = Vec::with_capacity(indices[0].len());
+        let mut set_stamps = Vec::with_capacity(indices[0].len());
         for &(t, off1) in &indices[0] {
             let mut offs = [off1, 0, 0, 0];
+            let mut stamps = [t, 0, 0, 0];
             let mut sum: i64 = t;
             let mut ok = true;
             for k in 1..CAMERAS {
@@ -210,6 +271,7 @@ impl RawLog {
                 match best {
                     Some((d, o, s)) if d <= SET_TOL_NS => {
                         offs[k] = o;
+                        stamps[k] = s;
                         sum += s;
                     }
                     _ => {
@@ -220,6 +282,7 @@ impl RawLog {
             }
             if ok {
                 sets.push((sum.div_euclid(CAMERAS as i64), offs)); // int(mean) of positive stamps
+                set_stamps.push(stamps);
             }
         }
         let imu = parse_imu(&dir.join("imu0.csv"))?;
@@ -228,8 +291,10 @@ impl RawLog {
             width,
             height,
             bytes_per_frame: bpf,
+            scale,
             raws,
             sets,
+            set_stamps,
             n_cam1: indices[0].len(),
             imu,
         })
@@ -237,37 +302,50 @@ impl RawLog {
 
     /// Width of the frames the VIO sees.
     pub fn out_width(&self) -> usize {
-        self.width / SCALE
+        self.width / (SCALE / self.scale)
     }
 
     pub fn out_height(&self) -> usize {
-        self.height / SCALE
+        self.height / (SCALE / self.scale)
+    }
+
+    /// One camera's frame at a byte offset, as the VIO sees it.
+    pub fn frame(&self, cam: usize, offset: usize) -> Vec<u8> {
+        let src = &self.raws[cam][offset..offset + self.bytes_per_frame];
+        if self.scale == SCALE {
+            return src.to_vec();
+        }
+        halve(src, self.width, self.height)
+    }
+
+    /// Every (stamp, byte offset) of one camera's index file, sets or not.
+    pub fn index(&self, cam: usize) -> Result<Vec<(i64, usize)>, LogError> {
+        parse_index(&self.dir.join(format!("cam{}_index.csv", cam + 1)))
     }
 
     /// The four frames of a set, halved as OpenCV's INTER_AREA halves them.
     pub fn frames(&self, offs: &[usize; CAMERAS]) -> Vec<Vec<u8>> {
-        let (w, h) = (self.width, self.height);
-        let (ow, oh) = (self.out_width(), self.out_height());
         offs.iter()
             .enumerate()
-            .map(|(k, &o)| {
-                let src = &self.raws[k][o..o + self.bytes_per_frame];
-                let mut out = vec![0u8; ow * oh];
-                for y in 0..oh {
-                    let r0 = &src[(2 * y) * w..(2 * y + 1) * w];
-                    let r1 = &src[(2 * y + 1) * w..(2 * y + 2) * w];
-                    let row = &mut out[y * ow..(y + 1) * ow];
-                    for x in 0..ow {
-                        let s = r0[2 * x] as u32
-                            + r0[2 * x + 1] as u32
-                            + r1[2 * x] as u32
-                            + r1[2 * x + 1] as u32;
-                        row[x] = ((s + 2) >> 2) as u8;
-                    }
-                }
-                let _ = h;
-                out
-            })
+            .map(|(k, &o)| self.frame(k, o))
             .collect()
     }
+}
+
+/// A mono8 frame at half size: the rounded mean of each 2x2 block, `(a + b + c + d + 2) >> 2`,
+/// which is OpenCV's INTER_AREA for an exact 2x. `src` holds `height` rows of `width` bytes.
+pub fn halve(src: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let (ow, oh) = (width / SCALE, height / SCALE);
+    let mut out = vec![0u8; ow * oh];
+    for y in 0..oh {
+        let r0 = &src[(2 * y) * width..(2 * y + 1) * width];
+        let r1 = &src[(2 * y + 1) * width..(2 * y + 2) * width];
+        let row = &mut out[y * ow..(y + 1) * ow];
+        for x in 0..ow {
+            let s =
+                r0[2 * x] as u32 + r0[2 * x + 1] as u32 + r1[2 * x] as u32 + r1[2 * x + 1] as u32;
+            row[x] = ((s + 2) >> 2) as u8;
+        }
+    }
+    out
 }

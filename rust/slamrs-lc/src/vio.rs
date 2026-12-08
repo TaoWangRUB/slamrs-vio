@@ -84,6 +84,28 @@ impl Vio {
         Ok(())
     }
 
+    /// One sample, checked by the core as it is pushed.
+    pub fn push_imu(&mut self, t_ns: i64, gyr: [f64; 3], acc: [f64; 3]) -> Result<(), VioError> {
+        self.inner.push_imu(t_ns, gyr, acc)
+    }
+
+    /// The stamp of the newest IMU sample the core holds.
+    pub fn last_imu_t_ns(&self) -> Option<i64> {
+        self.inner.last_imu_t_ns()
+    }
+
+    /// Of the last tracked frameset: observations, landmarks, the estimator's `measure` phase in
+    /// milliseconds, and whether it became a keyframe. The snapshot's numbers without building one.
+    pub fn frame_counts(&self) -> Option<(usize, usize, f64, bool)> {
+        let s = self.inner.last_stats()?;
+        Some((
+            s.num_observations,
+            s.num_landmarks,
+            s.timings.measure_ns as f64 / 1e6,
+            s.took_keyframe,
+        ))
+    }
+
     pub fn track(
         &mut self,
         t_ns: i64,
@@ -200,4 +222,42 @@ pub fn status_int(s: VioStatus) -> i64 {
         VioStatus::NeedMoreImu => 0,
         VioStatus::Tracking => 1,
     }
+}
+
+/// The columns of slamrs_vio.csv, as scripts/slamrs/run_slamrs.py writes them.
+pub const CSV_HEADER: &str = "t_ns,status,tx,ty,tz,qx,qy,qz,qw,vx,vy,vz,bax,bay,baz,bgx,bgy,bgz,num_obs,num_landmarks,track_ms,fe_ms,est_ms";
+
+/// One row of slamrs_vio.csv: the replay and the live run write the same bytes for the same pose.
+pub fn csv_row(
+    t_ns: i64,
+    r: &VioResult,
+    num_obs: usize,
+    num_landmarks: usize,
+    track_ms: f64,
+    fe_ms: f64,
+    est_ms: f64,
+) -> String {
+    use crate::fmtg::g9;
+    let mut row = format!("{},{}", t_ns, status_int(r.status));
+    for v in r
+        .world_from_rig
+        .iter()
+        .chain(r.velocity.iter())
+        .chain(r.accel_bias.iter())
+        .chain(r.gyro_bias.iter())
+    {
+        row.push(',');
+        row.push_str(&g9(*v));
+    }
+    for v in [
+        num_obs as f64,
+        num_landmarks as f64,
+        track_ms,
+        fe_ms,
+        est_ms,
+    ] {
+        row.push(',');
+        row.push_str(&g9(v));
+    }
+    row
 }
