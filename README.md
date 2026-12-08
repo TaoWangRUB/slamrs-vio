@@ -40,6 +40,7 @@ rust/target/release/slamrs-lc replay <imglog dir> <out dir> --no-lc \
 rust/target/release/slamrs-lc live --out <out dir>      # the VIO on live data: waits for its sources
 rust/target/release/slamrs-lc feed <imglog dir>         # a recorded log in the rig's place
 rust/target/release/slamrs-lc watch                     # the poses of a running live
+scripts/check_live.sh <run6 imglog dir>                 # the live VIO's checks, each with a verdict
 scripts/deploy_tx2.sh                                   # cross-compile, copy to the TX2
 ```
 

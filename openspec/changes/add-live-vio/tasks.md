@@ -45,6 +45,8 @@ R32.7.6, GPU lane, fast profile). run6 is `imglog_run6_20260907_143036` (88 s, 1
   why, and its `live_summary.json` is still JSON.
 - [x] 2.7 Poses to subscribers (`watch`, `link_tool watch`) while tracking: one per tracked
   set, the same values as the CSV.
+- [x] 2.8 `scripts/check_live.sh <run6>`: the checks of `docs/live-link.md` in one run, each
+  with a verdict, on a port of its own.
 
 ## 3. The start (D18)
 

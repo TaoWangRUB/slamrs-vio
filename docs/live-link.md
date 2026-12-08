@@ -169,6 +169,7 @@ reconnects when `live` restarts. `slamrs_link::Subscriber` reads poses.
 Each of these must hold after any change to the link or to `live`. `<run6>` is
 `imglog_run6_20260907_143036`; the checksums are of the pose columns
 (`cut -d, -f1-20 slamrs_vio.csv | md5sum`), reference profile, CPU lane.
+`scripts/check_live.sh <run6>` runs them all, in about 17 minutes, and says which hold.
 
 | check | expected |
 |---|---|
@@ -187,4 +188,5 @@ The 12 sets that are never tracked on run6 lie in its IMU holes: `imu0.csv` has 
 80-109 ms, 5 s apart.
 
 The checks at the log's pace need a machine that keeps up and is left alone: a build running
-beside one cost it 88 sets.
+beside one cost it 88 sets. When one of them fails, the script prints how many sets were
+dropped behind: bytes that differ with nothing dropped are the real failure.
