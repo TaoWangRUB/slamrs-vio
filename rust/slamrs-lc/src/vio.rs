@@ -216,6 +216,68 @@ impl Vio {
     }
 }
 
+/// The image size the calibration is for, per camera: `[width, height]`.
+pub fn resolutions(calib_json: &str) -> Result<Vec<[usize; 2]>, String> {
+    let calibration: Calibration<f64> =
+        Calibration::from_json_str(calib_json).map_err(|e| e.to_string())?;
+    Ok(calibration
+        .resolution
+        .iter()
+        .map(|r| [r[0] as usize, r[1] as usize])
+        .collect())
+}
+
+/// What the first frameset pays and no later one does - on the GPU lane about a second, in
+/// which the kernels are compiled - paid here, on a VIO of its own and on synthetic framesets,
+/// before a real one arrives. The compiled kernels belong to the process, so the VIO made
+/// after this one finds them. Returns the milliseconds each synthetic set took.
+pub fn warm_up(
+    calib_json: &str,
+    config_json: &str,
+    threads: usize,
+    gpu: bool,
+) -> Result<Vec<f64>, String> {
+    const BLOCK: usize = 16;
+    const STEP_NS: i64 = 5_000_000;
+    let res = resolutions(calib_json)?;
+    let [w, h] = *res.first().ok_or("the calibration has no camera")?;
+    let mut vio = Vio::new(calib_json, config_json, threads, gpu)?;
+    // blocks of random grey: corners for the detector, a different image for every camera,
+    // the same in every set for the tracker
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut grey = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as u8
+    };
+    let across = w / BLOCK + 1;
+    let frames: Vec<Vec<u8>> = (0..vio.camera_count())
+        .map(|_| {
+            let cells: Vec<u8> = (0..across * (h / BLOCK + 1)).map(|_| grey()).collect();
+            let mut image = vec![0u8; w * h];
+            for (i, px) in image.iter_mut().enumerate() {
+                *px = cells[(i / w / BLOCK) * across + (i % w) / BLOCK];
+            }
+            image
+        })
+        .collect();
+    let mut took = Vec::new();
+    let mut t_imu = 1_000_000_000_i64;
+    for k in 1..=3_i64 {
+        let t = 1_000_000_000 + k * 10 * STEP_NS;
+        while t_imu <= t + STEP_NS {
+            vio.push_imu(t_imu, [0.0; 3], [0.0, 0.0, 9.80665])
+                .map_err(|e| e.to_string())?;
+            t_imu += STEP_NS;
+        }
+        let started = std::time::Instant::now();
+        vio.track(t, &frames, w, h).map_err(|e| e.to_string())?;
+        took.push(started.elapsed().as_secs_f64() * 1e3);
+    }
+    Ok(took)
+}
+
 /// `int(r.status)` of the Python boundary.
 pub fn status_int(s: VioStatus) -> i64 {
     match s {

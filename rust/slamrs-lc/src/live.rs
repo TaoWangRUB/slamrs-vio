@@ -1,10 +1,19 @@
 //! `slamrs-lc live`: the VIO on camera frames and IMU samples as they arrive over the link.
 //!
-//! The same call sequence as `replay` - the rest correction over the first two seconds of IMU,
-//! every sample up to 20 ms past a frameset pushed before it is tracked - so a log fed without
-//! loss (`feed --lossless`, `--policy all`) gives the replay's poses to the byte. What differs
-//! live is which sets are tracked: with `--policy newest` the tracker takes the newest complete
-//! set when it is free and the ones that arrived meanwhile are dropped and counted.
+//! The same call sequence as `replay` - the rest correction over two seconds of IMU, every
+//! sample up to 20 ms past a frameset pushed before it is tracked - so a log fed without loss
+//! (`feed --lossless`, `--policy all --start replay`) gives the replay's poses to the byte.
+//!
+//! Two things differ live. Which sets are tracked: with `--policy newest` the tracker takes the
+//! newest set the IMU covers when it is free, and the ones that arrived meanwhile are dropped
+//! and counted. And the start: a replay starts where its log starts; a live VIO has to choose.
+//! It starts on a frameset that follows two seconds at rest, measures the correction over
+//! those two seconds, and gives the core their mean as the reading its start attitude is taken
+//! from - the core takes it from one sample, and one sample is off by its noise. With
+//! `--start motion`, the default, a rig that lies still is waited for, and that frameset is
+//! the last one before it moves: the four cameras barely overlap, so a rig that stands still
+//! gives the VIO no depth, and one that was started standing drifts on its IMU until the drift
+//! itself passes for parallax.
 //!
 //! Threads: one per connection reads messages into the inbox (IMU samples, and frames through
 //! the assembler into sets); this thread owns the VIO and does everything else.
@@ -24,6 +33,15 @@ use crate::vio;
 const IMU_AHEAD_NS: i64 = 20_000_000;
 /// Incomplete sets kept while their missing frames may still arrive.
 const MAX_GROUPS: usize = 8;
+/// The start: samples kept beyond the two seconds of rest, for sets that wait their turn; and
+/// how long ago a rest may have ended and still be what the rig starts to move from.
+const REST_SPARE_NS: i64 = 1_000_000_000;
+/// The start: fewer samples than this in the two seconds are a hole, not a rest.
+const REST_MIN_SAMPLES: usize = 100;
+
+/// A frameset at rest: the set, the correction measured over the two seconds before it, the
+/// number of samples that is over, and their spread as text.
+type Rest = (FrameSet, RestCalib, usize, String);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -39,6 +57,21 @@ pub enum Policy {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Start {
+    /// Start on the first frameset that follows two seconds at rest - but while the rig lies
+    /// still, wait, and start on the last frameset before it moves. The gyro bias and gravity
+    /// are measured over the two seconds before the first frameset, and the start attitude is
+    /// their mean. While the rig lies still there is no pose.
+    Motion,
+    /// Start on the first frameset that follows two seconds at rest, measured the same way,
+    /// whether the rig then moves or not.
+    Still,
+    /// As the replay: the correction from the first two seconds of the IMU stream, the start
+    /// attitude from the one sample at the first frameset.
+    Replay,
+}
+
 pub struct LiveArgs {
     pub listen: Endpoint,
     pub out: Option<PathBuf>,
@@ -47,10 +80,14 @@ pub struct LiveArgs {
     pub threads: usize,
     pub gpu: bool,
     pub policy: Policy,
+    pub start: Start,
+    pub warmup: bool,
     pub queue: usize,
     pub imu_lag_ns: i64,
     pub rest_gyro_std: f64,
     pub rest_accel_std: f64,
+    pub move_gyro_std: f64,
+    pub move_accel_std: f64,
     pub imu_wait_ms: u64,
     pub status_s: f64,
     pub once: bool,
@@ -294,8 +331,13 @@ fn source(conn: &mut Stream, sh: &Shared) -> io::Result<()> {
                     ib.sets_in += 1;
                     match ib.policy {
                         Policy::Newest => {
-                            ib.behind += ib.sets.len() as u64;
-                            ib.sets.clear();
+                            // The tracker chooses among the sets that wait - the newest
+                            // one the IMU covers - so they are kept, up to a few. Past
+                            // that the tracker is behind, and the oldest gives way.
+                            while ib.sets.len() >= ib.cap {
+                                ib.sets.pop_front();
+                                ib.behind += 1;
+                            }
                         }
                         Policy::All => {
                             while ib.sets.len() >= ib.cap && !STOP.load(Ordering::Relaxed) {
@@ -383,15 +425,35 @@ struct Totals {
 pub fn run(a: &LiveArgs) -> Result<(), String> {
     let read =
         |p: &PathBuf| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
-    let mut vio = vio::Vio::new(&read(&a.calib)?, &read(&a.config)?, a.threads, a.gpu)?;
+    let (calib_json, config_json) = (read(&a.calib)?, read(&a.config)?);
+    if a.start == Start::Motion && a.move_gyro_std <= 0.0 && a.move_accel_std <= 0.0 {
+        return Err(
+            "--start motion with both --move limits at 0 has nothing to tell motion by and would never start: use --start still".into(),
+        );
+    }
+    if a.warmup {
+        // before anything listens: a source that connects finds a tracker that is ready
+        match vio::warm_up(&calib_json, &config_json, a.threads, a.gpu) {
+            Ok(took) => println!(
+                "live: warm-up on synthetic framesets: {} ms",
+                took.iter()
+                    .map(|t| format!("{t:.0}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Err(e) => eprintln!("live: warm-up failed ({e}): the first frameset pays for it"),
+        }
+    }
+    let mut vio = vio::Vio::new(&calib_json, &config_json, a.threads, a.gpu)?;
     let cams = vio.camera_count();
     let listener = Listener::bind(&a.listen).map_err(|e| format!("{}: {e}", a.listen))?;
     println!(
-        "live: listening on {}; {} cameras, lane {}, policy {:?}",
+        "live: listening on {}; {} cameras, lane {}, policy {:?}, start {:?}",
         a.listen,
         cams,
         if vio.gpu() { "gpu" } else { "cpu" },
-        a.policy
+        a.policy,
+        a.start
     );
     let shared = Arc::new(Shared {
         inbox: Mutex::new(Inbox {
@@ -467,6 +529,14 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
     let (mut rest_t, mut rest_acc, mut rest_gyr): (Vec<i64>, Vec<[f64; 3]>, Vec<[f64; 3]>) =
         (Vec::new(), Vec::new(), Vec::new());
     let mut calib: Option<RestCalib> = None;
+    // --start still: the last seconds of samples as they came (stamp, accelerometer, gyro),
+    // kept until a frameset finds two still seconds of them before it
+    let mut raw: VecDeque<(i64, [f64; 3], [f64; 3])> = VecDeque::new();
+    // --start motion: the last frameset of the rest so far - what the VIO starts on when the
+    // rig moves
+    let mut resting: Option<Rest> = None;
+    // the core has not taken its start attitude yet, and is to take it from the rest's mean
+    let mut level_start = a.start != Start::Replay;
     // corrected samples not yet pushed into the VIO: (stamp, gyro, accelerometer)
     let mut imu_q: VecDeque<(i64, [f64; 3], [f64; 3])> = VecDeque::new();
     let mut imu_last: Option<i64> = None;
@@ -514,26 +584,24 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
                     shared.space.notify_all();
                 }
                 Policy::Newest => {
-                    if let Some(newest) = ib.sets.pop_back() {
-                        ib.behind += ib.sets.len() as u64;
-                        ib.sets.clear();
-                        if calib.is_none() {
+                    if !ib.sets.is_empty() {
+                        if calib.is_none() && a.start == Start::Replay {
                             // nothing is tracked before the rest is known: the newest set waits
-                            tot.at_rest += held.len() as u64;
+                            tot.at_rest += (held.len() + ib.sets.len() - 1) as u64;
                             held.clear();
+                            held.extend(ib.sets.pop_back());
+                            ib.sets.clear();
+                        } else {
+                            // All of them join the sets held, and step 3 takes the newest one
+                            // the IMU covers. Taking the newest one here would do while the IMU
+                            // runs ahead of the frames. When it arrives after them, the newest
+                            // set is the one whose samples are still missing, and a set that
+                            // could be tracked now would be dropped for it.
+                            held.extend(ib.sets.drain(..));
                         }
-                        // Sets already held are waiting for their IMU samples and stay: they
-                        // are nearer to them than the new one. Replacing them would starve the
-                        // tracker for as long as the IMU arrives later than the frames.
-                        held.push_back(newest);
-                        while held.len() > a.queue.max(1) {
-                            held.pop_front();
-                            tot.no_imu += 1;
-                            wait_since = None;
-                            complain(format!(
-                                "{} framesets wait for IMU samples that do not arrive: oldest dropped",
-                                a.queue.max(1)
-                            ));
+                        while calib.is_none() && held.len() > a.queue.max(1) {
+                            held.pop_front(); // before the start: counted, not complained about
+                            tot.at_rest += 1;
                         }
                     }
                 }
@@ -557,6 +625,20 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
                 if imu_last.is_none_or(|p| t > p) {
                     imu_q.push_back((t, rest.gyr(&gyr), rest.acc(&acc)));
                     imu_last = Some(t);
+                } else {
+                    tot.imu_refused += 1;
+                }
+                continue;
+            }
+            if a.start != Start::Replay {
+                if raw.back().is_none_or(|s| t > s.0) {
+                    raw.push_back((t, acc, gyr));
+                    while raw
+                        .front()
+                        .is_some_and(|s| s.0 < t - REST_NS - REST_SPARE_NS)
+                    {
+                        raw.pop_front();
+                    }
                 } else {
                     tot.imu_refused += 1;
                 }
@@ -607,9 +689,119 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
             calib = Some(rest);
         }
 
+        // 3a. the start (--start still, --start motion): on a frameset with two still
+        // seconds before it
+        while calib.is_none() && a.start != Start::Replay {
+            // decide on a set once the IMU has passed it: all there is before it has arrived
+            let passed = |t: i64| raw.back().is_some_and(|s| s.0 > t);
+            let pick = if a.start == Start::Still && a.policy == Policy::Newest {
+                held.iter().rposition(|s| passed(s.t_ns))
+            } else {
+                // in order: every set is owed a pose (all), or may be the one the rig starts
+                // to move after (motion)
+                held.front().filter(|s| passed(s.t_ns)).map(|_| 0)
+            };
+            let Some(i) = pick else { break };
+            tot.at_rest += i as u64;
+            held.drain(..i);
+            let Some(set) = held.pop_front() else { break };
+            let t = set.t_ns;
+            let from = t - REST_NS;
+            let (w_acc, w_gyr): (Vec<[f64; 3]>, Vec<[f64; 3]>) = raw
+                .iter()
+                .filter(|s| s.0 >= from && s.0 < t)
+                .map(|s| (s.1, s.2))
+                .unzip();
+            // the samples reach back the two seconds, and are not a handful around a hole
+            let reaches = raw.front().is_some_and(|s| s.0 <= from + IMU_AHEAD_NS)
+                && w_acc.len() >= REST_MIN_SAMPLES;
+            let (gs, as_) = (max_std(&w_gyr), max_std(&w_acc));
+            let over = |g: f64, acc: f64| (g > 0.0 && gs > g) || (acc > 0.0 && as_ > acc);
+            let spread = format!("gyro std {gs:.4}, accel std {as_:.3}");
+            let secs = REST_NS as f64 * 1e-9;
+            // what the VIO starts on, if this set settles it: the set, its rest, how many
+            // samples that is over and how much they spread
+            let mut start_on: Option<Rest> = None;
+            if !reaches || (a.start == Start::Still && over(a.rest_gyro_std, a.rest_accel_std)) {
+                let what = if reaches {
+                    format!(
+                        "the rig moved in the {secs:.0} s before the frameset at {t} ns ({spread}; limits {} rad/s, {} m/s2)",
+                        a.rest_gyro_std, a.rest_accel_std
+                    )
+                } else {
+                    format!("less than {secs:.0} s of IMU samples before the frameset at {t} ns")
+                };
+                if a.policy == Policy::All && a.start == Start::Still {
+                    return Err(format!(
+                        "{what}: every set is owed a pose and this one cannot start the VIO; --start replay starts as the replay does"
+                    ));
+                }
+                if reaches {
+                    complain(format!("{what}: hold it still to start"));
+                }
+                tot.at_rest += 1;
+            } else if a.start == Start::Still {
+                let rest = RestCalib::from_rest(&w_acc, &w_gyr, w_acc.len());
+                start_on = Some((set, rest, w_acc.len(), spread));
+            } else {
+                // --start motion. A rest that ended more than a second ago is not the
+                // instant before this set any more.
+                if resting
+                    .as_ref()
+                    .is_some_and(|r| r.0.t_ns < t - REST_SPARE_NS)
+                {
+                    resting = None;
+                    tot.at_rest += 1;
+                }
+                let rest = RestCalib::from_rest(&w_acc, &w_gyr, w_acc.len());
+                if !over(a.move_gyro_std, a.move_accel_std) {
+                    // lying still: this set is now the last one of the rest
+                    if resting.replace((set, rest, w_acc.len(), spread)).is_some() {
+                        tot.at_rest += 1;
+                    }
+                } else if let Some(last) = resting.take() {
+                    println!(
+                        "live: the rig moves ({spread} before the frameset at {t} ns; it lies still below {} rad/s, {} m/s2): starting on the last frameset of its rest",
+                        a.move_gyro_std, a.move_accel_std
+                    );
+                    held.push_front(set);
+                    start_on = Some(last);
+                } else if !over(a.rest_gyro_std, a.rest_accel_std) {
+                    // In a hand, say: at rest, and not lying still. A hand's tremor is motion
+                    // the cameras see, so there is nothing to wait for.
+                    println!(
+                        "live: the rig is at rest and does not lie still ({spread}; it lies still below {} rad/s, {} m/s2): starting now",
+                        a.move_gyro_std, a.move_accel_std
+                    );
+                    start_on = Some((set, rest, w_acc.len(), spread));
+                } else {
+                    complain(format!(
+                        "the rig is moving and has not been at rest yet ({spread}; limits {} rad/s, {} m/s2): hold it still for {secs:.0} s to start",
+                        a.rest_gyro_std, a.rest_accel_std
+                    ));
+                    tot.at_rest += 1;
+                }
+            }
+            if let Some((set, rest, n, spread)) = start_on {
+                let from = set.t_ns - REST_NS;
+                println!(
+                    "live: rest over {n} samples before the first frameset: gyro bias [{:.5} {:.5} {:.5}] rad/s, |a| {:.3} m/s2 ({spread})",
+                    rest.g0[0], rest.g0[1], rest.g0[2], rest.a0_norm
+                );
+                for s in raw.drain(..).filter(|s| s.0 >= from) {
+                    imu_q.push_back((s.0, rest.gyr(&s.2), rest.acc(&s.1)));
+                    imu_last = Some(s.0);
+                }
+                held.push_front(set);
+                calib = Some(rest);
+            }
+        }
+
         // 3. track what is held
-        while calib.is_some() {
-            if a.policy == Policy::Newest {
+        while let Some(rest) = calib {
+            // not before the first pose of a chosen start: that set is the one the rest was
+            // measured before, and with --start motion the last one before the rig moved
+            if a.policy == Policy::Newest && (tot.tracked > 0 || a.start == Start::Replay) {
                 // the newest set the IMU covers goes next; what is older than it is dropped
                 let last = vio.last_imu_t_ns();
                 let trackable = |t: i64| {
@@ -634,6 +826,16 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
             };
             while imu_q.front().is_some_and(|s| s.0 < t + IMU_AHEAD_NS) {
                 if let Some((ti, g, acc)) = imu_q.pop_front() {
+                    // The core takes its start attitude from the first sample at or after its
+                    // first frameset, and that one sample is off the rest direction by its
+                    // noise: 0.03 m/s2 typical on this rig, up to 0.3 measured on the bench,
+                    // which is a rig that seems to accelerate by as much. It gets the mean.
+                    let acc = if level_start && ti >= t {
+                        level_start = false;
+                        rest.level()
+                    } else {
+                        acc
+                    };
                     if let Err(e) = vio.push_imu(ti, g, acc) {
                         tot.imu_refused += 1;
                         complain(format!("IMU sample refused: {e}"));
@@ -653,6 +855,7 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
                     Ok(r) => result = Some((set, started, r)),
                     Err(e) => {
                         tot.refused += 1;
+                        level_start = tot.tracked == 0 && a.start != Start::Replay;
                         complain(format!(
                             "frameset at {t} ns ({}x{}) refused: {e}",
                             set.width, set.height
@@ -666,19 +869,30 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
                 // set either (its row there has status 0), so neither does this.
                 if imu_q.is_empty() {
                     let since = *wait_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() < Duration::from_millis(a.imu_wait_ms) {
+                    // more sets wait for their samples than may: the oldest gives way
+                    let crowded = a.policy == Policy::Newest && held.len() > a.queue.max(1);
+                    if !crowded && since.elapsed() < Duration::from_millis(a.imu_wait_ms) {
                         break; // the samples that cover this set are still on their way
                     }
                     tot.no_imu += 1;
-                    complain(format!(
-                        "no IMU sample past the frameset at {t} ns after {} ms: set dropped",
-                        a.imu_wait_ms
-                    ));
+                    complain(if crowded {
+                        format!(
+                            "{} framesets wait for IMU samples that do not arrive: oldest dropped",
+                            a.queue.max(1)
+                        )
+                    } else {
+                        format!(
+                            "no IMU sample past the frameset at {t} ns after {} ms: set dropped",
+                            a.imu_wait_ms
+                        )
+                    });
                 } else {
                     tot.imu_gap += 1;
                 }
                 held.pop_front();
                 wait_since = None;
+                // the core has not started: the next set's first sample is its start again
+                level_start = tot.tracked == 0 && a.start != Start::Replay;
                 continue;
             }
             wait_since = None;
@@ -742,6 +956,7 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
             tot.last_t = t;
             tot.last_pos = p;
             tot.tracked += 1;
+            level_start = false;
             tot.track_ms.push(track_ms);
             tot.age_ms.push(age_ms);
             tot.wait_ms.push(wait_ms);
@@ -780,6 +995,8 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
                 "no IMU samples arriving".to_string()
             } else if frame_age.is_none_or(|s| s > 1.0) {
                 "no camera frames arriving".to_string()
+            } else if calib.is_none() && resting.is_some() {
+                "the rig lies still: the VIO starts when it moves".to_string()
             } else if calib.is_none() {
                 "measuring the rest: keep the rig still".to_string()
             } else {
@@ -788,8 +1005,13 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
                     tot.last_pos[0], tot.last_pos[1], tot.last_pos[2]
                 )
             };
+            let timing = if n == 0 {
+                String::new() // nothing is tracked yet
+            } else {
+                format!("track {tm:.0} ms  age {am:.0} / {a95:.0} ms  ")
+            };
             println!(
-                "live {:6.1} s  sets {:.1}/s  tracked {:.1}/s  dropped {:.1}/s  imu {:.0}/s  track {tm:.0} ms  age {am:.0} / {a95:.0} ms  {state}{}",
+                "live {:6.1} s  sets {:.1}/s  tracked {:.1}/s  dropped {:.1}/s  imu {:.0}/s  {timing}{state}{}",
                 t_start.elapsed().as_secs_f64(),
                 rate(sets_in, status_mark.0),
                 rate(tot.tracked, status_mark.1),
@@ -820,7 +1042,11 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
             break;
         }
         if a.once && ended && sources == 0 && calib.is_none() {
-            return Err("the source ended before the rig had stood still for two seconds".into());
+            return Err(if resting.is_some() {
+                "the source ended while the rig lay still: --start motion waits for it to move, --start still does not".into()
+            } else {
+                "the source ended before the rig had been at rest for two seconds".into()
+            });
         }
     }
 
@@ -838,6 +1064,10 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
             ib.imu_in,
         )
     };
+    // a rest that did not end: its last frameset was held back as the start and never was one
+    if calib.is_none() && resting.is_some() {
+        tot.at_rest += 1;
+    }
     let span_s = tot
         .first_t
         .map_or(0.0, |t0| (tot.last_t - t0) as f64 * 1e-9);
@@ -853,7 +1083,7 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
         0.0
     };
     let summary = format!(
-        "{{\n \"sets_received\": {sets_in},\n \"sets_during_rest\": {},\n \"sets_tracked\": {},\n \"used_percent\": {used:.2},\n \"tracked_hz\": {rate:.3},\n \"dropped_behind\": {},\n \"dropped_no_imu\": {},\n \"dropped_imu_gap\": {},\n \"refused_by_vio\": {},\n \"incomplete_sets\": {incomplete},\n \"frames_refused\": {refused_frames},\n \"lost_at_senders\": {sender_drops},\n \"imu_samples\": {imu_in},\n \"imu_refused\": {},\n \"imu_holes\": {},\n \"imu_max_step_ms\": {:.3},\n \"track_ms\": [{:.3}, {:.3}, {:.3}],\n \"age_ms\": [{:.3}, {:.3}, {:.3}],\n \"wait_ms\": [{:.3}, {:.3}, {:.3}],\n \"span_s\": {span_s:.3},\n \"path_m\": {:.4},\n \"first_to_last_m\": {:.4}\n}}\n",
+        "{{\n \"sets_received\": {sets_in},\n \"sets_during_rest\": {},\n \"sets_tracked\": {},\n \"used_percent\": {used:.2},\n \"tracked_hz\": {rate:.3},\n \"dropped_behind\": {},\n \"dropped_no_imu\": {},\n \"dropped_imu_gap\": {},\n \"refused_by_vio\": {},\n \"incomplete_sets\": {incomplete},\n \"frames_refused\": {refused_frames},\n \"lost_at_senders\": {sender_drops},\n \"imu_samples\": {imu_in},\n \"imu_refused\": {},\n \"imu_holes\": {},\n \"imu_max_step_ms\": {:.3},\n \"track_ms\": [{}, {}, {}],\n \"age_ms\": [{}, {}, {}],\n \"wait_ms\": [{}, {}, {}],\n \"span_s\": {span_s:.3},\n \"path_m\": {:.4},\n \"first_to_last_m\": {:.4}\n}}\n",
         tot.at_rest,
         tot.tracked,
         behind + held_dropped,
@@ -863,15 +1093,15 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
         tot.imu_refused,
         tot.imu_holes,
         tot.imu_max_step_ns as f64 * 1e-6,
-        pct(&mut tot.track_ms, 50.0),
-        mean(&tot.track_ms),
-        pct(&mut tot.track_ms, 95.0),
-        pct(&mut tot.age_ms, 50.0),
-        mean(&tot.age_ms),
-        pct(&mut tot.age_ms, 95.0),
-        pct(&mut tot.wait_ms, 50.0),
-        mean(&tot.wait_ms),
-        pct(&mut tot.wait_ms, 95.0),
+        jnum(pct(&mut tot.track_ms, 50.0)),
+        jnum(mean(&tot.track_ms)),
+        jnum(pct(&mut tot.track_ms, 95.0)),
+        jnum(pct(&mut tot.age_ms, 50.0)),
+        jnum(mean(&tot.age_ms)),
+        jnum(pct(&mut tot.age_ms, 95.0)),
+        jnum(pct(&mut tot.wait_ms, 50.0)),
+        jnum(mean(&tot.wait_ms)),
+        jnum(pct(&mut tot.wait_ms, 95.0)),
         tot.path_m,
         dist(&tot.first_pos, &tot.last_pos),
     );
@@ -879,21 +1109,53 @@ pub fn run(a: &LiveArgs) -> Result<(), String> {
         let path = dir.join("live_summary.json");
         std::fs::write(&path, &summary).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    println!(
-        "live: {} of {offered} sets tracked ({used:.1} %, {rate:.1} Hz over {span_s:.1} s); dropped behind {}, in IMU gaps {}, no IMU {}, refused {}; track median {:.1} ms p95 {:.1}; pose age median {:.1} ms p95 {:.1}; path {:.2} m, first-to-last {:.3} m",
-        tot.tracked,
-        behind + held_dropped,
-        tot.imu_gap,
-        tot.no_imu,
-        tot.refused,
-        pct(&mut tot.track_ms, 50.0),
-        pct(&mut tot.track_ms, 95.0),
-        pct(&mut tot.age_ms, 50.0),
-        pct(&mut tot.age_ms, 95.0),
-        tot.path_m,
-        dist(&tot.first_pos, &tot.last_pos),
-    );
+    if tot.tracked == 0 {
+        println!(
+            "live: 0 of {offered} sets tracked; {sets_in} received, {} of them before a start; dropped behind {}, in IMU gaps {}, no IMU {}, refused {}",
+            tot.at_rest,
+            behind + held_dropped,
+            tot.imu_gap,
+            tot.no_imu,
+            tot.refused,
+        );
+    } else {
+        println!(
+            "live: {} of {offered} sets tracked ({used:.1} %, {rate:.1} Hz over {span_s:.1} s); dropped behind {}, in IMU gaps {}, no IMU {}, refused {}; track median {:.1} ms p95 {:.1}; pose age median {:.1} ms p95 {:.1}; path {:.2} m, first-to-last {:.3} m",
+            tot.tracked,
+            behind + held_dropped,
+            tot.imu_gap,
+            tot.no_imu,
+            tot.refused,
+            pct(&mut tot.track_ms, 50.0),
+            pct(&mut tot.track_ms, 95.0),
+            pct(&mut tot.age_ms, 50.0),
+            pct(&mut tot.age_ms, 95.0),
+            tot.path_m,
+            dist(&tot.first_pos, &tot.last_pos),
+        );
+    }
+    if calib.is_none() {
+        println!(
+            "live: the VIO did not start: {}",
+            if resting.is_some() {
+                "the rig lay still to the end (--start motion waits for it to move, --start still does not)"
+            } else if sets_in == 0 {
+                "no frameset arrived"
+            } else {
+                "no frameset followed two seconds at rest"
+            }
+        );
+    }
     Ok(())
+}
+
+/// A number for the summary file, which is JSON: `null` where nothing was measured.
+fn jnum(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:.3}")
+    } else {
+        "null".into()
+    }
 }
 
 fn mean(v: &[f64]) -> f64 {

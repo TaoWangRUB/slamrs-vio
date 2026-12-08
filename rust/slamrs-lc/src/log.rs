@@ -64,6 +64,8 @@ pub struct RestCalib {
     pub corr: [f64; 3],
     /// |a| at rest before the correction.
     pub a0_norm: f64,
+    /// The direction of the accelerometer's mean at rest: up, in the sensor's frame.
+    pub up: [f64; 3],
 }
 
 impl RestCalib {
@@ -95,7 +97,18 @@ impl RestCalib {
             g0,
             corr,
             a0_norm: a0n,
+            up: [a0[0] / a0n, a0[1] / a0n, a0[2] / a0n],
         }
+    }
+
+    /// What the corrected accelerometer reads on average while the rig rests: g along the
+    /// direction measured at rest. One sample is this plus its noise.
+    pub fn level(&self) -> [f64; 3] {
+        [
+            9.80665 * self.up[0],
+            9.80665 * self.up[1],
+            9.80665 * self.up[2],
+        ]
     }
 
     pub fn gyr(&self, g: &[f64; 3]) -> [f64; 3] {

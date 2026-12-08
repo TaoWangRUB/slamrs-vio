@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 use crate::link::{self, Endpoint, Stream};
 use crate::log::{CAMERAS, RawLog, SCALE, parse_imu_raw};
 
+/// With `--start-set`, how long before the first frameset the IMU stream begins.
+const IMU_LEAD_NS: i64 = 2_500_000_000;
+
 pub struct FeedArgs {
     pub log: PathBuf,
     pub to: Endpoint,
@@ -72,7 +75,17 @@ pub fn run(a: &FeedArgs) -> Result<(), String> {
     });
 
     let delay_ns = (a.frame_delay_ms * 1e6) as i64;
-    let t_first = imu.t[0].min(log.sets[picks[0]].0 + delay_ns);
+    // From the middle of a log the IMU starts shortly before the first set, as a rig switched
+    // on at that moment would: `live` then has to find its rest in what follows.
+    let mut ii = 0usize;
+    if a.start_set > 0 {
+        let from = log.sets[picks[0]].0 - IMU_LEAD_NS;
+        ii = imu.t.partition_point(|&t| t < from);
+    }
+    if ii >= imu.t.len() {
+        return Err("no IMU samples at or after the first frameset".into());
+    }
+    let t_first = imu.t[ii].min(log.sets[picks[0]].0 + delay_ns);
     let wall0 = Instant::now();
     let mut late = Duration::ZERO;
     let mut pace = |event_t: i64| {
@@ -88,7 +101,7 @@ pub fn run(a: &FeedArgs) -> Result<(), String> {
         }
     };
     let io = |e: std::io::Error| format!("{}: {e}", a.to);
-    let (mut seq, mut ii) = (1u64, 0usize);
+    let mut seq = 1u64;
     let mut send_t = 0i64;
     for (k, &n) in picks.iter().enumerate() {
         send_t = log.sets[n].0 + delay_ns;

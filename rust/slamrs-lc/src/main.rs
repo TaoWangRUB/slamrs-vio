@@ -85,8 +85,21 @@ enum Command {
         /// What to do when sets arrive faster than they are tracked.
         #[arg(long, value_enum, default_value_t = live::Policy::Newest)]
         policy: live::Policy,
-        /// Sets that may wait: for their IMU samples (newest), or for the tracker before the
-        /// sender is held back (all).
+        /// How the VIO starts. `still`: on the first frameset that follows two still seconds,
+        /// whether the rig then moves or not. `motion`: the same, except that a rig that lies
+        /// still is waited for - the VIO starts on the last frameset before it moves. Both
+        /// measure the bias and gravity over the two seconds and take their mean as the start
+        /// attitude. `replay`: as the replay does, from the first two seconds of the IMU
+        /// stream and the one sample at the first frameset - a log fed with --policy all then
+        /// gives the replay's poses to the byte.
+        #[arg(long, value_enum, default_value_t = live::Start::Motion)]
+        start: live::Start,
+        /// Do not track synthetic framesets before listening. The first real frameset then
+        /// pays for what they would have: about a second on the GPU lane.
+        #[arg(long)]
+        no_warmup: bool,
+        /// Sets that may wait: for the tracker or for their IMU samples (newest), or for the
+        /// tracker before the sender is held back (all).
         #[arg(long, default_value_t = 4)]
         queue: usize,
         /// CPU frontend worker threads (the estimator is always one thread).
@@ -104,13 +117,24 @@ enum Command {
         /// Calibrated camera-IMU lag in nanoseconds: t_imu = t_cam + lag.
         #[arg(long, default_value_t = log::IMU_LAG_NS)]
         imu_lag_ns: i64,
-        /// The rig must stand this still for its first two seconds: largest gyro standard
-        /// deviation of an axis, rad/s (0 = do not check).
+        /// The rig must stand this still for the two seconds the start is measured over:
+        /// largest gyro standard deviation of an axis, rad/s (0 = do not check).
         #[arg(long, default_value_t = 0.08)]
         rest_gyro_std: f64,
         /// The same for the accelerometer, m/s2 (0 = do not check).
         #[arg(long, default_value_t = 0.5)]
         rest_accel_std: f64,
+        /// --start motion: the rig lies still while its last two seconds stay below this, and
+        /// the VIO waits; above it the rig is in a hand or moving, and the VIO starts. Largest
+        /// gyro standard deviation of an axis, rad/s (0 = do not check). Lying, the rig reads
+        /// 0.001-0.005; held still in a hand, 0.013 and more.
+        #[arg(long, default_value_t = 0.01)]
+        move_gyro_std: f64,
+        /// The same for the accelerometer, m/s2 (0 = do not check). It tells a hand from a
+        /// table badly (lying, the rig reads 0.03-0.14; in a hand, 0.09 and more), so it is
+        /// set above what the rig reads lying: it is there for a start without rotation.
+        #[arg(long, default_value_t = 0.25)]
+        move_accel_std: f64,
         /// How long a set waits for the IMU samples that cover it before it is dropped.
         #[arg(long, default_value_t = 200)]
         imu_wait_ms: u64,
@@ -136,7 +160,8 @@ enum Command {
         /// Send every Nth set: 2 turns a 20 fps log into a 10 fps camera.
         #[arg(long, default_value_t = 1)]
         every: usize,
-        /// First set to send.
+        /// First set to send. Above 0 the IMU starts 2.5 s before it, as on a rig switched on
+        /// at that moment.
         #[arg(long, default_value_t = 0)]
         start_set: usize,
         /// Stop after this many sets (0 = all).
@@ -455,6 +480,8 @@ fn main() -> ExitCode {
             listen,
             out,
             policy,
+            start,
+            no_warmup,
             queue,
             threads,
             gpu,
@@ -463,6 +490,8 @@ fn main() -> ExitCode {
             imu_lag_ns,
             rest_gyro_std,
             rest_accel_std,
+            move_gyro_std,
+            move_accel_std,
             imu_wait_ms,
             status_s,
             once,
@@ -474,10 +503,14 @@ fn main() -> ExitCode {
             threads,
             gpu,
             policy,
+            start,
+            warmup: !no_warmup,
             queue,
             imu_lag_ns,
             rest_gyro_std,
             rest_accel_std,
+            move_gyro_std,
+            move_accel_std,
             imu_wait_ms,
             status_s,
             once,
