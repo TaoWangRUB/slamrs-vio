@@ -9,3 +9,4 @@ __pycache__/
 # Recorded logs and replay results: tens of GB, kept outside git
 datasets/
 out/
+link/cpp/build/
