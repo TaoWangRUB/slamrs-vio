@@ -16,16 +16,27 @@ repo is the VIO.
 | GPU frontend lane (CubeCL / wgpu) | works on the laptop, the Mac and the TX2 |
 | Live (`slamrs-lc live`: cameras + IMU as they arrive, a pose per tracked set) | works fed from a log and on the rig on the bench; not yet carried on a walk |
 
-On the TX2 (GPU lane, fast profile) the VIO costs 48-52 ms per camera set and ends the 88 s
-run6 walk 0.23-0.31 m from its start, equal to the laptop's result to a millimetre. Everything
-measured up to the split is in [docs/measurements.md](docs/measurements.md).
+## Performance
 
-Live, a log fed without loss gives the replay's poses to the byte. On the TX2, fed run6 at
-the rig's 20 fps, it tracks 85-86 % of the sets (17 Hz), a pose 45 ms after its set, and 98 % at
-10 fps; on the rig, standing on the bench, all 20 sets a second are tracked. It starts when
-the rig is moved, and nobody has carried the rig with it yet. How it is fed, what it drops
-and how it starts is in [docs/live-link.md](docs/live-link.md); what was measured is in
-[openspec/changes/add-live-vio/tasks.md](openspec/changes/add-live-vio/tasks.md).
+run6 is an 88 s indoor walk of 40 m that ends where it started (1758 camera sets at 20 fps).
+Replayed, the VIO costs 48-52 ms per camera set on the TX2 (GPU lane, fast profile) and ends
+run6 0.23-0.31 m from its start, as on the laptop. Live:
+
+| | sets tracked | pose age, median | run6 first-to-last |
+|---|---|---|---|
+| laptop (CPU lane), run6 fed at 20 fps | 99 % | 25 ms | 0.32 m |
+| TX2 (GPU lane), run6 fed at 20 fps | 85-86 % (17 Hz) | 45 ms | 0.28-0.37 m |
+| TX2 (GPU lane), run6 fed at 10 fps | 98 % | 41 ms | 0.26 m |
+| TX2 on the rig, standing on the bench | 99-100 % (20 Hz) | 27-35 ms | - |
+
+Pose age is the time from a set's last frame arriving to its pose. Not yet carried on a walk.
+Details: [docs/live-link.md](docs/live-link.md),
+[openspec/changes/add-live-vio/tasks.md](openspec/changes/add-live-vio/tasks.md), and up to
+the split [docs/measurements.md](docs/measurements.md).
+
+Against cuVSLAM, on the same frames of two walks (laptop replays, each with its loop closure):
+
+![slam-rs + loop closure vs cuVSLAM SLAM](docs/slamrs_vs_cuvslam.png)
 
 ## Build and run
 
